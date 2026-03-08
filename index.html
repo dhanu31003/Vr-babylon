@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <title>VR Villa – Babylon.js</title>
+
+  <!-- Babylon core -->
+  <script src="https://cdn.babylonjs.com/babylon.js"></script>
+  <script src="https://cdn.babylonjs.com/loaders/babylonjs.loaders.min.js"></script>
+  <script src="https://cdn.babylonjs.com/gui/babylon.gui.min.js"></script>
+
+  <style>
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #000;
+    }
+
+    canvas {
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+  </style>
+</head>
+
+<body>
+  <canvas id="renderCanvas"></canvas>
+
+  <script>
+    const canvas = document.getElementById("renderCanvas");
+    const engine = new BABYLON.Engine(canvas, true, {
+      preserveDrawingBuffer: true,
+      stencil: true,
+      antialias: true
+    });
+
+    const TELEPORT_CONFIG = {
+      ringDiameter: 0.8,
+      ringThickness: 0.025,
+      progressDiameter: 0.72,
+      progressThickness: 0.015,
+      baseScale: 0.7,
+      hoverScale: 0.8,
+      baseOpacity: 0.08,
+      focusOpacity: 0.45,
+      hoverOpacity: 1.0,
+      gazeTime: 2000,
+      maxDistance: 8,
+      pickRadiusOffset: 0.2
+    };
+
+    const GAZE_CONFIG = {
+      rayLength: 30,
+      reticleSize: 18,
+      reticleThickness: 2
+    };
+
+    let currentGazeTarget = null;
+    let isInXR = false;
+    let coordMarker = null;
+    const CAMERA_LOCAL_Y = 0.9;
+    const TELEPORT_EYE_HEIGHT = 1.4;
+    const TELEPORT_RIG_OFFSET_Y = TELEPORT_EYE_HEIGHT - CAMERA_LOCAL_Y;
+
+    function getActiveCamera(scene, fallbackCamera) {
+      return scene.activeCamera || fallbackCamera;
+    }
+
+    function createTeleportPoint(scene, rig, floorPosition, rigTarget, labelText, options = {}) {
+      const settings = {
+        ringDiameter: options.ringDiameter ?? TELEPORT_CONFIG.ringDiameter,
+        ringThickness: options.ringThickness ?? TELEPORT_CONFIG.ringThickness,
+        progressDiameter: options.progressDiameter ?? TELEPORT_CONFIG.progressDiameter,
+        progressThickness: options.progressThickness ?? TELEPORT_CONFIG.progressThickness,
+        progressScale: options.progressScale ?? 1,
+        baseScale: TELEPORT_CONFIG.baseScale * (options.scaleFactor ?? 1),
+        hoverScale: TELEPORT_CONFIG.hoverScale * (options.scaleFactor ?? 1),
+        baseOpacity: options.baseOpacity ?? TELEPORT_CONFIG.baseOpacity,
+        focusOpacity: options.focusOpacity ?? TELEPORT_CONFIG.focusOpacity,
+        hoverOpacity: options.hoverOpacity ?? TELEPORT_CONFIG.hoverOpacity,
+        distanceLimit: options.distanceLimit ?? TELEPORT_CONFIG.maxDistance,
+        pickRadius: options.pickRadius
+          ?? ((options.ringDiameter ?? TELEPORT_CONFIG.ringDiameter) * 0.5 + TELEPORT_CONFIG.pickRadiusOffset)
+      };
+
+      /* ===== ROOT (FLOOR-LEVEL) ===== */
+      const root = new BABYLON.TransformNode("tpRoot", scene);
+      root.position.copyFrom(floorPosition);
+
+      /* ===== MAIN RING ===== */
+      const ring = BABYLON.MeshBuilder.CreateTorus("ring", {
+        diameter: settings.ringDiameter,
+        thickness: settings.ringThickness,
+        tessellation: 64
+      }, scene);
+
+      ring.position.y = 0.02;
+      ring.parent = root;
+
+      const ringMat = new BABYLON.PBRMaterial("ringMat", scene);
+      ringMat.emissiveColor = new BABYLON.Color3(0.0, 0.9, 1.0);
+      ringMat.albedoColor = BABYLON.Color3.Black();
+      ringMat.metallic = 0.0;
+      ringMat.roughness = 0.3;
+      ringMat.alpha = settings.baseOpacity;
+      ring.material = ringMat;
+
+      /* ===== PROGRESS RING ===== */
+      const progressMat = new BABYLON.StandardMaterial("progressMat", scene);
+      progressMat.emissiveColor = new BABYLON.Color3(1, 1, 1);
+      progressMat.alpha = 0.0;
+
+      let currentScale = settings.baseScale;
+      let lastPct = 0;
+
+      function buildProgressRing(arcValue) {
+        const mesh = BABYLON.MeshBuilder.CreateTorus("progress", {
+          diameter: settings.progressDiameter,
+          thickness: settings.progressThickness,
+          tessellation: 96,
+          arc: arcValue
+        }, scene);
+        mesh.position.y = 0.05;
+        mesh.parent = root;
+        mesh.material = progressMat;
+        mesh.scaling.setAll(currentScale * settings.progressScale);
+        return mesh;
+      }
+
+      let progressRing = buildProgressRing(0);
+
+      /* ===== LABEL ===== */
+      const labelPlane = BABYLON.MeshBuilder.CreatePlane("labelPlane", {
+        width: 2.6,
+        height: 0.6
+      }, scene);
+
+      labelPlane.parent = root;
+      labelPlane.position.y = 1.2;
+      labelPlane.billboardMode = BABYLON.Mesh.BILLBOARDMODE_ALL;
+      labelPlane.isPickable = false;
+
+      const labelTex = BABYLON.GUI.AdvancedDynamicTexture.CreateForMesh(labelPlane);
+      const label = new BABYLON.GUI.TextBlock();
+      label.text = labelText;
+      label.color = "white";
+      label.fontSize = 96;
+      label.textWrapping = true;
+      label.resizeToFit = true;
+      label.alpha = 0;
+      labelTex.addControl(label);
+
+      /* ===== PICK TARGET ===== */
+      const pickMesh = BABYLON.MeshBuilder.CreateDisc("tpPick", {
+        radius: settings.pickRadius,
+        tessellation: 48
+      }, scene);
+      pickMesh.parent = root;
+      pickMesh.position.y = 0.03;
+      pickMesh.rotation.x = Math.PI / 2;
+      pickMesh.isVisible = false;
+      pickMesh.isPickable = true;
+
+      /* ===== INTERACTION STATE ===== */
+      let hovering = false;
+      let teleportTriggered = false;
+      let gazeStart = 0;
+      let fuseEnabled = true;
+
+      function resetProgressRing() {
+        if (progressRing) {
+          progressRing.dispose();
+        }
+        progressRing = buildProgressRing(0);
+      }
+
+      function setHovering(state, options = {}) {
+        const keepTriggered = options.keepTriggered ?? false;
+        const fuse = options.fuse ?? true;
+        if (state) {
+          if (hovering || teleportTriggered) {
+            return;
+          }
+          hovering = true;
+          fuseEnabled = fuse;
+          if (fuseEnabled) {
+            gazeStart = performance.now();
+          }
+          lastPct = 0;
+          if (progressRing) {
+            progressRing.dispose();
+          }
+          progressRing = buildProgressRing(0.01);
+          label.alpha = 1;
+          progressMat.alpha = ringMat.alpha;
+        } else {
+          if (!hovering && !teleportTriggered) {
+            return;
+          }
+          hovering = false;
+          if (!keepTriggered) {
+            teleportTriggered = false;
+          }
+          fuseEnabled = true;
+          label.alpha = 0;
+          progressMat.alpha = 0.0;
+          resetProgressRing();
+        }
+      }
+
+      function teleportNow() {
+        rig.position.copyFrom(rigTarget);
+        teleportTriggered = true;
+        setHovering(false, { keepTriggered: true });
+      }
+
+      const gazeTarget = { setHovering, teleportNow };
+      pickMesh.metadata = { gazeTarget };
+
+      /* ===== UPDATE LOOP ===== */
+      scene.onBeforeRenderObservable.add(() => {
+        const activeCamera = getActiveCamera(scene, null);
+        if (!activeCamera) {
+          return;
+        }
+
+        const camWorld = activeCamera.getAbsolutePosition
+          ? activeCamera.getAbsolutePosition()
+          : (activeCamera.globalPosition || activeCamera.position);
+        const camFlat = camWorld.clone ? camWorld.clone() : new BABYLON.Vector3(camWorld.x, camWorld.y, camWorld.z);
+        camFlat.y = 0;
+        const ringFlat = root.getAbsolutePosition().clone();
+        ringFlat.y = 0;
+
+        const dist = BABYLON.Vector3.Distance(camFlat, ringFlat);
+
+        let targetAlpha = settings.baseOpacity;
+        if (dist <= settings.distanceLimit) {
+          targetAlpha = hovering ? settings.hoverOpacity : settings.focusOpacity;
+        }
+
+        ringMat.alpha += (targetAlpha - ringMat.alpha) * 0.12;
+        if (hovering) {
+          progressMat.alpha = ringMat.alpha;
+        }
+
+        const targetScale = hovering ? settings.hoverScale : settings.baseScale;
+        currentScale += (targetScale - currentScale) * 0.12;
+        ring.scaling.setAll(currentScale);
+        if (progressRing) {
+          progressRing.scaling.setAll(currentScale * settings.progressScale);
+        }
+
+        label.alpha = hovering ? 1 : 0;
+
+        if (hovering && fuseEnabled && !teleportTriggered) {
+          const elapsed = performance.now() - gazeStart;
+          const pct = Math.min(elapsed / TELEPORT_CONFIG.gazeTime, 1);
+
+          if (Math.abs(pct - lastPct) > 0.01) {
+            lastPct = pct;
+            if (progressRing) {
+              progressRing.dispose();
+            }
+            progressRing = buildProgressRing(Math.max(pct, 0.01));
+          }
+
+          if (pct >= 1) {
+            teleportNow();
+          }
+        }
+      });
+    }
+
+    function setCurrentTarget(nextTarget, options = {}) {
+      if (nextTarget === currentGazeTarget) {
+        return;
+      }
+      if (currentGazeTarget) {
+        currentGazeTarget.setHovering(false);
+      }
+      if (nextTarget) {
+        nextTarget.setHovering(true, options);
+      }
+      currentGazeTarget = nextTarget;
+    }
+
+    const createScene = async () => {
+      const scene = new BABYLON.Scene(engine);
+
+      /* ===============================
+         COLOR MANAGEMENT (BLENDER-LIKE)
+      =============================== */
+      scene.imageProcessingConfiguration.toneMappingEnabled = true;
+      scene.imageProcessingConfiguration.toneMappingType =
+        BABYLON.ImageProcessingConfiguration.TONEMAPPING_ACES;
+      scene.imageProcessingConfiguration.exposure = 1.25;
+      scene.imageProcessingConfiguration.contrast = 1.05;
+
+      scene.clearColor = new BABYLON.Color4(0.92, 0.92, 0.92, 1);
+
+      /* ===============================
+         CAMERA (VR / DESKTOP READY)
+      =============================== */
+      const rig = new BABYLON.TransformNode("cameraRig", scene);
+
+      const camera = new BABYLON.UniversalCamera(
+        "camera",
+        new BABYLON.Vector3(0, CAMERA_LOCAL_Y, 0),
+        scene
+      );
+      camera.parent = rig;
+      camera.attachControl(canvas, true);
+      camera.speed = 0.125; // desktop navigation (75% slower)
+      camera.angularSensibility = 4000;
+      camera.minZ = 0.05;
+      camera.keysUp = [87, 38]; // W, ArrowUp
+      camera.keysDown = [83, 40]; // S, ArrowDown
+      camera.keysLeft = [65, 37]; // A, ArrowLeft
+      camera.keysRight = [68, 39]; // D, ArrowRight
+      scene.activeCamera = camera;
+
+      rig.rotation.y = Math.PI / 2;
+
+      /* ===============================
+         LIGHTING (INTERIOR TUNED)
+      =============================== */
+
+      // Ambient hemispheric light
+      const hemi = new BABYLON.HemisphericLight(
+        "hemi",
+        new BABYLON.Vector3(0, 1, 0),
+        scene
+      );
+      hemi.intensity = 0.55;
+      hemi.diffuse = new BABYLON.Color3(1, 1, 1);
+      hemi.groundColor = new BABYLON.Color3(0.6, 0.6, 0.6);
+
+      // Main sunlight
+      const sun = new BABYLON.DirectionalLight(
+        "sun",
+        new BABYLON.Vector3(-0.3, -1, -0.2),
+        scene
+      );
+      sun.position = new BABYLON.Vector3(5, 8, 5);
+      sun.intensity = 1.1;
+
+      /* ===============================
+         ENVIRONMENT REFLECTIONS
+      =============================== */
+      const env = BABYLON.CubeTexture.CreateFromPrefilteredData(
+        "https://playground.babylonjs.com/textures/environment.env",
+        scene
+      );
+      scene.environmentTexture = env;
+      scene.environmentIntensity = 0.8;
+
+      /* ===============================
+         LOAD VILLA MODEL (FULL QUALITY)
+      =============================== */
+      const result = await BABYLON.SceneLoader.ImportMeshAsync(
+        "",
+        "./",
+        "villa_clean.glb",
+        scene
+      );
+
+      result.meshes.forEach(m => {
+        m.alwaysSelectAsActiveMesh = true;
+      });
+
+      /* ===============================
+         TELEPORT SYSTEM (GAZE BASED)
+      =============================== */
+      const teleportRigPos = (floorPos) =>
+        new BABYLON.Vector3(floorPos.x, floorPos.y + TELEPORT_RIG_OFFSET_Y, floorPos.z);
+
+      // Ground Floor
+      createTeleportPoint(
+        scene,
+        rig,
+        new BABYLON.Vector3(-0.767, 0.0, -1.688),
+        teleportRigPos(new BABYLON.Vector3(-0.767, 0.0, -1.688)),
+        "Main Entrance"
+      );
+      createTeleportPoint(
+        scene,
+        rig,
+        new BABYLON.Vector3(5.2, 0.0, -0.121),
+        teleportRigPos(new BABYLON.Vector3(5.2, 0.0, -0.121)),
+        "Hallway"
+      );
+      createTeleportPoint(
+        scene,
+        rig,
+        new BABYLON.Vector3(8.243, 0.0, -0.717),
+        teleportRigPos(new BABYLON.Vector3(8.243, 0.0, -0.717)),
+        "Bedroom 1"
+      );
+      createTeleportPoint(
+        scene,
+        rig,
+        new BABYLON.Vector3(8.218, 0.0, 0.585),
+        teleportRigPos(new BABYLON.Vector3(8.218, 0.0, 0.585)),
+        "Bedroom 2"
+      );
+
+      // Stairs (smaller ring like A-Frame)
+      createTeleportPoint(
+        scene,
+        rig,
+        new BABYLON.Vector3(1.354, 1.021, 1.697),
+        teleportRigPos(new BABYLON.Vector3(1.354, 1.021, 1.697)),
+        "Stairs 1",
+        {
+          scaleFactor: 0.7,
+          ringDiameter: 1.0,
+          ringThickness: 0.05,
+          progressDiameter: 0.9,
+          progressThickness: 0.03,
+          progressScale: 1.2
+        }
+      );
+      createTeleportPoint(
+        scene,
+        rig,
+        new BABYLON.Vector3(-0.016, 2.449, 0.79),
+        teleportRigPos(new BABYLON.Vector3(-0.016, 2.449, 0.79)),
+        "Stairs 2",
+        {
+          scaleFactor: 0.7,
+          ringDiameter: 1.0,
+          ringThickness: 0.05,
+          progressDiameter: 0.9,
+          progressThickness: 0.03,
+          progressScale: 1.2
+        }
+      );
+
+      // Upper Floor
+      createTeleportPoint(
+        scene,
+        rig,
+        new BABYLON.Vector3(3.004, 3.0, 1.083),
+        teleportRigPos(new BABYLON.Vector3(3.004, 3.0, 1.083)),
+        "Bedroom 3"
+      );
+      createTeleportPoint(
+        scene,
+        rig,
+        new BABYLON.Vector3(2.469, 3.0, -2.432),
+        teleportRigPos(new BABYLON.Vector3(2.469, 3.0, -2.432)),
+        "Bedroom 3 In"
+      );
+      createTeleportPoint(
+        scene,
+        rig,
+        new BABYLON.Vector3(6.697, 3.0, 1.153),
+        teleportRigPos(new BABYLON.Vector3(6.697, 3.0, 1.153)),
+        "Terrace"
+      );
+
+      /* ===============================
+         GAZE RETICLE + GAZE RAY
+      =============================== */
+      const ui = BABYLON.GUI.AdvancedDynamicTexture.CreateFullscreenUI("gazeUI", true, scene);
+      const reticle = new BABYLON.GUI.Ellipse();
+      reticle.width = `${GAZE_CONFIG.reticleSize}px`;
+      reticle.height = `${GAZE_CONFIG.reticleSize}px`;
+      reticle.thickness = GAZE_CONFIG.reticleThickness;
+      reticle.color = "white";
+      reticle.background = "transparent";
+      reticle.alpha = 0.85;
+      reticle.isHitTestVisible = false;
+      reticle.horizontalAlignment = BABYLON.GUI.Control.HORIZONTAL_ALIGNMENT_CENTER;
+      reticle.verticalAlignment = BABYLON.GUI.Control.VERTICAL_ALIGNMENT_CENTER;
+      reticle.isVisible = false;
+      ui.addControl(reticle);
+
+      const gazeRay = BABYLON.MeshBuilder.CreateLines("gazeRay", {
+        points: [BABYLON.Vector3.Zero(), new BABYLON.Vector3(0, 0, 1)],
+        updatable: true
+      }, scene);
+      gazeRay.color = new BABYLON.Color3(0.0, 0.9, 1.0);
+      gazeRay.isPickable = false;
+      gazeRay.isVisible = false;
+
+      /* ===============================
+         XR SETUP (META QUEST READY)
+      =============================== */
+      if (navigator.xr && navigator.xr.isSessionSupported) {
+        try {
+          const supported = await navigator.xr.isSessionSupported("immersive-vr");
+          if (supported) {
+            const xr = await scene.createDefaultXRExperienceAsync({
+              uiOptions: { sessionMode: "immersive-vr" }
+            });
+            xr.baseExperience.camera.parent = rig;
+            xr.baseExperience.onStateChangedObservable.add((state) => {
+              isInXR = state === BABYLON.WebXRState.IN_XR;
+              reticle.isVisible = isInXR;
+              gazeRay.isVisible = isInXR;
+              setCurrentTarget(null);
+            });
+          }
+        } catch (error) {
+          // XR not available or blocked; keep desktop mode.
+        }
+      }
+
+      scene.onBeforeRenderObservable.add(() => {
+        if (!isInXR) {
+          return;
+        }
+
+        const activeCamera = getActiveCamera(scene, camera);
+        if (!activeCamera) {
+          return;
+        }
+
+        const ray = activeCamera.getForwardRay(GAZE_CONFIG.rayLength);
+        const pick = scene.pickWithRay(
+          ray,
+          (mesh) => mesh && mesh.metadata && mesh.metadata.gazeTarget
+        );
+
+        const nextTarget = pick && pick.hit ? pick.pickedMesh.metadata.gazeTarget : null;
+        setCurrentTarget(nextTarget, { fuse: true });
+        reticle.color = currentGazeTarget ? "#00e5ff" : "white";
+
+        const rayLength = pick && pick.hit ? pick.distance : GAZE_CONFIG.rayLength;
+        const rayEnd = ray.origin.add(ray.direction.scale(rayLength));
+        BABYLON.MeshBuilder.CreateLines(null, { points: [ray.origin, rayEnd], instance: gazeRay });
+      });
+
+      scene.onPointerObservable.add((pointerInfo) => {
+        if (isInXR) {
+          return;
+        }
+
+        if (pointerInfo.type === BABYLON.PointerEventTypes.POINTERMOVE) {
+          const pick = scene.pick(
+            scene.pointerX,
+            scene.pointerY,
+            (mesh) => mesh && mesh.metadata && mesh.metadata.gazeTarget
+          );
+          const nextTarget = pick && pick.hit ? pick.pickedMesh.metadata.gazeTarget : null;
+          setCurrentTarget(nextTarget, { fuse: true });
+        }
+
+        if (pointerInfo.type === BABYLON.PointerEventTypes.POINTERDOWN) {
+          if (pointerInfo.event && pointerInfo.event.shiftKey) {
+            const pick = scene.pick(
+              scene.pointerX,
+              scene.pointerY,
+              (mesh) => mesh && mesh.isPickable && (!mesh.metadata || !mesh.metadata.gazeTarget)
+            );
+            if (pick && pick.hit && pick.pickedPoint) {
+              const p = pick.pickedPoint;
+              console.log(`Teleport coord: x=${p.x.toFixed(3)}, y=${p.y.toFixed(3)}, z=${p.z.toFixed(3)}`);
+
+              if (coordMarker) {
+                coordMarker.dispose();
+              }
+              coordMarker = BABYLON.MeshBuilder.CreateSphere("coordMarker", { diameter: 0.08 }, scene);
+              coordMarker.position.copyFrom(p);
+              const markerMat = new BABYLON.StandardMaterial("coordMarkerMat", scene);
+              markerMat.emissiveColor = new BABYLON.Color3(1, 0.2, 0.2);
+              coordMarker.material = markerMat;
+            }
+            return;
+          }
+
+          if (currentGazeTarget && currentGazeTarget.teleportNow) {
+            currentGazeTarget.teleportNow();
+          }
+        }
+
+        if (pointerInfo.type === BABYLON.PointerEventTypes.POINTEROUT) {
+          setCurrentTarget(null);
+        }
+      });
+
+      scene.onBeforeRenderObservable.add(() => {
+        camera.speed = isInXR ? 0.0 : 0.125;
+      });
+
+      return scene;
+    };
+
+    createScene().then(scene => {
+      engine.runRenderLoop(() => {
+        scene.render();
+      });
+    });
+
+    window.addEventListener("resize", () => {
+      engine.resize();
+    });
+  </script>
+</body>
+
+</html>
